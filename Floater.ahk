@@ -1,0 +1,473 @@
+#Requires AutoHotkey v2.0
+#SingleInstance Force
+
+; Floater - pin a window always-on-top with a floating mini-control.
+; Implemented with static hotkeys + raw Win32 windows (DllCall) so it runs on
+; this machine's AutoHotkey build, which is missing parts of the Gui/Func APIs.
+
+; ============================ Configuration ============================
+HOTKEY_LABEL       := "Ctrl+Alt+T" ; keep in sync with the ^!t hotkey defined below
+FOLLOW_INTERVAL_MS := 50           ; widget follow / housekeeping tick
+WIDGET_W           := 104          ; widget width (px)
+WIDGET_H           := 30           ; widget height (px)
+WIDGET_GAP_X       := 4            ; horizontal dock offset at the right edge
+WIDGET_GAP_Y       := 2            ; gap above the window's top edge
+INSIDE_INSET       := 150          ; dock this far in from the right edge when maximized or when there is no room above (clears the caption buttons)
+UNPINNABLE_CLASSES := ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "WorkerW", "Progman", "NotifyIconOverflowWindow"]
+
+; ============================ Win32 constants ============================
+WS_MAXIMIZE      := 0x01000000
+WS_MINIMIZE      := 0x20000000
+WS_MAXIMIZEBOX   := 0x00010000
+WS_THICKFRAME    := 0x00040000
+WS_POPUP         := 0x80000000
+WS_EX_TOPMOST    := 0x00000008
+WS_EX_TOOLWINDOW := 0x00000080
+WS_EX_NOACTIVATE := 0x08000000
+SW_SHOWNOACTIVATE := 4
+SW_MAXIMIZE      := 3
+SW_MINIMIZE      := 6
+SW_RESTORE       := 9
+SWP_NOSIZE       := 0x1
+SWP_NOMOVE       := 0x2
+SWP_NOZORDER     := 0x4
+SWP_NOACTIVATE   := 0x10
+HWND_TOPMOST     := -1
+HWND_NOTOPMOST   := -2
+WM_SETCURSOR      := 0x0020
+WM_MOUSEMOVE      := 0x0200
+WM_LBUTTONDOWN    := 0x0201
+WM_LBUTTONUP      := 0x0202
+WM_CAPTURECHANGED := 0x0215
+WM_PAINT          := 0x000F
+WM_DESTROY        := 0x0002
+WM_NCDESTROY      := 0x0082
+DT_CENTER        := 0x00000001
+DT_VCENTER       := 0x00000004
+DT_SINGLELINE    := 0x00000008
+
+; ============================ Module state ============================
+PinOf      := Map()   ; target hwnd -> widget hwnd
+WidgetOf   := Map()   ; widget hwnd -> Map of state
+PinList    := []      ; pinned target hwnds, ordered bottom -> top
+LastActive := 0
+NextId     := 1
+
+; button columns (x start, width) inside the widget: minimize/restore | [drag area] | unpin
+BTN_X1 := 2, BTN_W := 32
+BTN_X3 := 70
+
+BTN_TXT_MIN     := "_"
+BTN_TXT_RESTORE := "O"
+BTN_TXT_CLOSE   := "X"
+
+H_INST         := DllCall("GetModuleHandle", "Ptr", 0, "Ptr")
+H_BRUSH        := DllCall("CreateSolidBrush", "UInt", 0x2B2B2B, "Ptr")
+H_FONT         := DllCall("CreateFontW", "Int", -15, "Int", 0, "Int", 0, "Int", 0, "Int", 700,
+    "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0,
+    "Str", "Segoe UI", "Ptr")
+H_CURSOR_HAND  := DllCall("LoadCursorW", "Ptr", 0, "Ptr", 32649, "Ptr") ; IDC_HAND
+H_CURSOR_MOVE  := DllCall("LoadCursorW", "Ptr", 0, "Ptr", 32646, "Ptr") ; IDC_SIZEALL
+
+global WIDGET_CLASS := "FloaterWidgetWnd"
+global WNDPROC_CB := 0
+
+A_IconTip := "Floater - " HOTKEY_LABEL " pins/unpins the active window"
+
+^!t:: TogglePin()
+
+InitWidgetClass()
+
+; ============================ Core logic ============================
+TogglePin() {
+    global LastActive
+    active := DllCall("GetForegroundWindow", "Ptr")
+    if !active
+        return
+    if WidgetOf.Has(active)
+        active := WidgetOf[active]["target"]
+    if PinOf.Has(active) {
+        UnpinTarget(active)
+        return
+    }
+    if !IsPinnable(active)
+        return
+    if !CreateWidget(active)
+        return
+    DllCall("SetWindowPos", "Ptr", active, "Ptr", HWND_TOPMOST, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+    PinList.Push(active)
+    LastActive := active
+    SetTimer TrackTick, FOLLOW_INTERVAL_MS
+    RestackPins()
+}
+
+UnpinTarget(target) {
+    if !PinOf.Has(target)
+        return
+    if DllCall("IsWindow", "Ptr", target, "UInt")
+        DllCall("SetWindowPos", "Ptr", target, "Ptr", HWND_NOTOPMOST, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+    wid := WidgetOf.Has(PinOf[target]) ? WidgetOf[PinOf[target]] : ""
+    if wid
+        WidgetOf.Delete(PinOf[target])
+    PinOf.Delete(target)
+    for i, t in PinList {
+        if t == target {
+            PinList.RemoveAt(i)
+            break
+        }
+    }
+    if wid
+        DllCall("DestroyWindow", "Ptr", wid["hwnd"])
+    if PinList.Length = 0
+        SetTimer TrackTick, 0
+    else
+        RestackPins()
+}
+
+CreateWidget(target) {
+    global
+    id := NextId++
+    hwnd := DllCall("CreateWindowExW", "UInt", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        "Str", WIDGET_CLASS, "Str", "Floater", "UInt", WS_POPUP,
+        "Int", 0, "Int", 0, "Int", WIDGET_W, "Int", WIDGET_H,
+        "Ptr", 0, "Ptr", 0, "Ptr", H_INST, "Ptr", 0, "Ptr")
+    if !hwnd
+        return 0
+    st := Map()
+    st["id"] := id
+    st["hwnd"] := hwnd
+    st["target"] := target
+    st["lastX"] := ""
+    st["lastY"] := ""
+    st["offsetX"] := 0
+    st["offsetY"] := 0
+    st["dragging"] := false
+    st["downBtn"] := 0
+    st["dragStartCurX"] := 0
+    st["dragStartCurY"] := 0
+    st["dragStartWinX"] := 0
+    st["dragStartWinY"] := 0
+    style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
+    st["stateFlags"] := style & WS_MINIMIZE
+    WidgetOf[hwnd] := st
+    PinOf[target] := hwnd
+    PositionWidget(st, true)
+    DllCall("ShowWindow", "Ptr", hwnd, "Int", SW_SHOWNOACTIVATE)
+    return hwnd
+}
+
+GetBaseWidgetPos(target) {
+    rc := GetFrameRect(target)
+    if rc.r <= rc.l || rc.b <= rc.t
+        return ""
+    wa := GetWorkArea((rc.l + rc.r) // 2, (rc.t + rc.b) // 2)
+    style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
+    if style & WS_MAXIMIZE {
+        x := rc.r - WIDGET_W - INSIDE_INSET
+        y := rc.t + 4
+    } else {
+        x := rc.r - WIDGET_W + WIDGET_GAP_X
+        y := rc.t - WIDGET_H - WIDGET_GAP_Y
+        if y < wa.t {
+            y := rc.t + 4
+            x := rc.r - WIDGET_W - INSIDE_INSET
+        }
+    }
+    return { x: x, y: y, wa: wa }
+}
+
+PositionWidget(st, force := false) {
+    if st["dragging"]
+        return
+    target := st["target"]
+    base := GetBaseWidgetPos(target)
+    if !base
+        return
+    wa := base.wa
+    x := base.x + st["offsetX"]
+    y := base.y + st["offsetY"]
+    x := Min(Max(x, wa.l), Max(wa.r - WIDGET_W, wa.l))
+    y := Min(Max(y, wa.t), Max(wa.b - WIDGET_H, wa.t))
+    if force || x != st["lastX"] || y != st["lastY"] {
+        st["lastX"] := x
+        st["lastY"] := y
+        DllCall("SetWindowPos", "Ptr", st["hwnd"], "Ptr", 0, "Int", x, "Int", y, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    }
+}
+
+TrackTick() {
+    global LastActive
+    for t in PinList.Clone() {
+        if !DllCall("IsWindow", "Ptr", t, "UInt") {
+            UnpinTarget(t)
+            continue
+        }
+        st := WidgetOf.Has(PinOf[t]) ? WidgetOf[PinOf[t]] : ""
+        if !st {
+            UnpinTarget(t)
+            continue
+        }
+        style := DllCall("GetWindowLongW", "Ptr", t, "Int", -16, "UInt")
+        flags := style & WS_MINIMIZE
+        if !st.Has("stateFlags") || flags != st["stateFlags"] {
+            st["stateFlags"] := flags
+            DllCall("InvalidateRect", "Ptr", st["hwnd"], "Ptr", 0, "Int", 1)
+        }
+        if (style & WS_MINIMIZE) || !DllCall("IsWindowVisible", "Ptr", t, "UInt")
+            continue  ; parked: the widget stays at its last position
+        PositionWidget(st)
+    }
+    cur := DllCall("GetForegroundWindow", "Ptr")
+    if cur != LastActive {
+        LastActive := cur
+        if cur && PinOf.Has(cur) && PinList[PinList.Length] != cur {
+            for i, t in PinList {
+                if t == cur {
+                    PinList.RemoveAt(i)
+                    break
+                }
+            }
+            PinList.Push(cur)
+            RestackPins()
+        }
+    }
+}
+
+; Restack pins top -> bottom, each widget directly above its target.
+; Only called when the order changes (pin/unpin/activation).
+RestackPins() {
+    prev := HWND_TOPMOST
+    loop PinList.Length {
+        t := PinList[PinList.Length - A_Index + 1]
+        if !PinOf.Has(t) || !WidgetOf.Has(PinOf[t])
+            continue
+        wid := WidgetOf[PinOf[t]]
+        DllCall("SetWindowPos", "Ptr", wid["hwnd"], "Ptr", prev, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+        style := DllCall("GetWindowLongW", "Ptr", t, "Int", -16, "UInt")
+        if !(style & WS_MINIMIZE) {
+            DllCall("SetWindowPos", "Ptr", t, "Ptr", wid["hwnd"], "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+            prev := t
+        } else {
+            prev := wid["hwnd"]
+        }
+    }
+}
+
+IsPinnable(hwnd) {
+    if !DllCall("IsWindow", "Ptr", hwnd, "UInt")
+        return false
+    if DllCall("GetWindowLongW", "Ptr", hwnd, "Int", -16, "UInt") & WS_MINIMIZE
+        return false
+    buf := Buffer(256 * 2, 0)
+    DllCall("GetClassNameW", "Ptr", hwnd, "Ptr", buf, "Int", 256, "Int")
+    cls := StrGet(buf)
+    for bad in UNPINNABLE_CLASSES {
+        if cls = bad
+            return false
+    }
+    return true
+}
+
+GetFrameRect(hwnd) {
+    rc := Buffer(16)
+    if DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 9, "Ptr", rc, "UInt", 16) != 0
+        DllCall("GetWindowRect", "Ptr", hwnd, "Ptr", rc)
+    return { l: NumGet(rc, 0, "Int"), t: NumGet(rc, 4, "Int"), r: NumGet(rc, 8, "Int"), b: NumGet(rc, 12, "Int") }
+}
+
+GetWorkArea(cx, cy) {
+    hmon := DllCall("MonitorFromPoint", "Int64", (cy << 32) | (cx & 0xFFFFFFFF), "UInt", 2, "Ptr")
+    mi := Buffer(40)
+    NumPut("UInt", 40, mi, 0)
+    DllCall("GetMonitorInfoW", "Ptr", hmon, "Ptr", mi)
+    return { l: NumGet(mi, 20, "Int"), t: NumGet(mi, 24, "Int"), r: NumGet(mi, 28, "Int"), b: NumGet(mi, 32, "Int") }
+}
+
+; ============================ Widget window ============================
+InitWidgetClass() {
+    global
+    WNDPROC_CB := CallbackCreate(WidgetWndProc, , 4)
+    wc := Buffer(80, 0)
+    NumPut("UInt", 80, wc, 0)            ; cbSize
+    NumPut("UInt", 0x00020000, wc, 4)    ; CS_DROPSHADOW
+    NumPut("Ptr", WNDPROC_CB, wc, 8)     ; lpfnWndProc
+    NumPut("Ptr", H_INST, wc, 24)        ; hInstance
+    NumPut("Ptr", H_CURSOR_MOVE, wc, 40) ; hCursor
+    NumPut("Ptr", H_BRUSH, wc, 48)       ; hbrBackground
+    NumPut("Ptr", StrPtr(WIDGET_CLASS), wc, 64) ; lpszClassName
+    if !DllCall("RegisterClassExW", "Ptr", wc, "UShort")
+        throw Error("failed to register Floater widget window class")
+}
+
+WidgetWndProc(hwnd, msg, wParam, lParam) {
+    if msg = WM_PAINT {
+        PaintWidget(hwnd)
+        return 0
+    }
+    if msg = WM_SETCURSOR {
+        hitTest := lParam & 0xFFFF
+        if hitTest = 1 { ; HTCLIENT
+            st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
+            if st && st["dragging"] {
+                DllCall("SetCursor", "Ptr", H_CURSOR_MOVE)
+                return 1
+            }
+            pt := Buffer(8, 0)
+            DllCall("GetCursorPos", "Ptr", pt)
+            DllCall("ScreenToClient", "Ptr", hwnd, "Ptr", pt)
+            cx := NumGet(pt, 0, "Int")
+            if (cx >= BTN_X1 && cx < BTN_X1 + BTN_W) || (cx >= BTN_X3 && cx < BTN_X3 + BTN_W)
+                DllCall("SetCursor", "Ptr", H_CURSOR_HAND)
+            else
+                DllCall("SetCursor", "Ptr", H_CURSOR_MOVE)
+            return 1
+        }
+    }
+    if msg = WM_LBUTTONDOWN {
+        st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
+        if !st
+            return 0
+        x := (lParam << 48) >> 48
+        if x >= BTN_X1 && x < BTN_X1 + BTN_W {
+            st["downBtn"] := 1
+        } else if x >= BTN_X3 && x < BTN_X3 + BTN_W {
+            st["downBtn"] := 3
+        } else {
+            st["downBtn"] := 0
+            pt := Buffer(8, 0)
+            DllCall("GetCursorPos", "Ptr", pt)
+            st["dragStartCurX"] := NumGet(pt, 0, "Int")
+            st["dragStartCurY"] := NumGet(pt, 4, "Int")
+            rc := Buffer(16, 0)
+            DllCall("GetWindowRect", "Ptr", hwnd, "Ptr", rc)
+            st["dragStartWinX"] := NumGet(rc, 0, "Int")
+            st["dragStartWinY"] := NumGet(rc, 4, "Int")
+            st["dragging"] := true
+            DllCall("SetCapture", "Ptr", hwnd)
+        }
+        return 0
+    }
+    if msg = WM_MOUSEMOVE {
+        st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
+        if st && st["dragging"] {
+            pt := Buffer(8, 0)
+            DllCall("GetCursorPos", "Ptr", pt)
+            curX := NumGet(pt, 0, "Int")
+            curY := NumGet(pt, 4, "Int")
+            deltaX := curX - st["dragStartCurX"]
+            deltaY := curY - st["dragStartCurY"]
+            newX := st["dragStartWinX"] + deltaX
+            newY := st["dragStartWinY"] + deltaY
+
+            wa := GetWorkArea(curX, curY)
+            newX := Min(Max(newX, wa.l), Max(wa.r - WIDGET_W, wa.l))
+            newY := Min(Max(newY, wa.t), Max(wa.b - WIDGET_H, wa.t))
+
+            if newX != st["lastX"] || newY != st["lastY"] {
+                st["lastX"] := newX
+                st["lastY"] := newY
+                DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 0, "Int", newX, "Int", newY, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+            }
+
+            target := st["target"]
+            if DllCall("IsWindow", "Ptr", target, "UInt") && DllCall("IsWindowVisible", "Ptr", target, "UInt") {
+                style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
+                if !(style & WS_MINIMIZE) {
+                    base := GetBaseWidgetPos(target)
+                    if base {
+                        st["offsetX"] := newX - base.x
+                        st["offsetY"] := newY - base.y
+                    }
+                }
+            }
+            return 0
+        }
+    }
+    if msg = WM_LBUTTONUP {
+        st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
+        if !st
+            return 0
+        if st["dragging"] {
+            st["dragging"] := false
+            DllCall("ReleaseCapture")
+            return 0
+        }
+        downBtn := st["downBtn"]
+        st["downBtn"] := 0
+
+        x := (lParam << 48) >> 48
+        btn := 0
+        if x >= BTN_X1 && x < BTN_X1 + BTN_W
+            btn := 1
+        else if x >= BTN_X3 && x < BTN_X3 + BTN_W
+            btn := 3
+
+        if downBtn = btn && btn != 0 {
+            target := st["target"]
+            if !DllCall("IsWindow", "Ptr", target, "UInt") {
+                UnpinTarget(target)
+                return 0
+            }
+            if btn = 1 {
+                style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
+                if style & WS_MINIMIZE
+                    DllCall("ShowWindow", "Ptr", target, "Int", SW_RESTORE)
+                else
+                    DllCall("ShowWindow", "Ptr", target, "Int", SW_MINIMIZE)
+                DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 1)
+            } else if btn = 3 {
+                UnpinTarget(target)
+            }
+        }
+        return 0
+    }
+    if msg = WM_CAPTURECHANGED {
+        st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
+        if st
+            st["dragging"] := false
+        return 0
+    }
+    if msg = WM_DESTROY {
+        if WidgetOf.Has(hwnd)
+            WidgetOf.Delete(hwnd)
+    }
+    return DllCall("DefWindowProcW", "Ptr", hwnd, "UInt", msg, "Ptr", wParam, "Ptr", lParam, "Ptr")
+}
+
+PaintWidget(hwnd) {
+    global
+    static ps := Buffer(72, 0)
+    st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
+    hdc := DllCall("BeginPaint", "Ptr", hwnd, "Ptr", ps, "Ptr")
+    if !hdc
+        return
+    rc := Buffer(16, 0)
+    DllCall("GetClientRect", "Ptr", hwnd, "Ptr", rc)
+    DllCall("FillRect", "Ptr", hdc, "Ptr", rc, "Ptr", H_BRUSH)
+    DllCall("SetBkMode", "Ptr", hdc, "Int", 1) ; TRANSPARENT
+    DllCall("SetTextColor", "Ptr", hdc, "UInt", 0xF0F0F0)
+    oldFont := DllCall("SelectObject", "Ptr", hdc, "Ptr", H_FONT, "Ptr")
+    btn1Text := BTN_TXT_MIN
+    if st {
+        target := st["target"]
+        if DllCall("IsWindow", "Ptr", target, "UInt") {
+            style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
+            if style & WS_MINIMIZE
+                btn1Text := BTN_TXT_RESTORE
+        }
+    }
+    DrawButtonText(hdc, BTN_X1, btn1Text)
+    DrawButtonText(hdc, BTN_X3, BTN_TXT_CLOSE)
+    if oldFont
+        DllCall("SelectObject", "Ptr", hdc, "Ptr", oldFont, "Ptr")
+    DllCall("EndPaint", "Ptr", hwnd, "Ptr", ps)
+}
+
+DrawButtonText(hdc, x, txt) {
+    rc := Buffer(16)
+    NumPut("Int", x, rc, 0)
+    NumPut("Int", 0, rc, 4)
+    NumPut("Int", x + BTN_W, rc, 8)
+    NumPut("Int", WIDGET_H, rc, 12)
+    DllCall("DrawTextW", "Ptr", hdc, "Str", txt, "Int", StrLen(txt), "Ptr", rc, "UInt", DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+}
