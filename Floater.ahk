@@ -208,6 +208,8 @@ CreateWidget(target) {
     st["dragStartCurY"] := 0
     st["dragStartWinX"] := 0
     st["dragStartWinY"] := 0
+    st["dragStartOffsetX"] := 0
+    st["dragStartOffsetY"] := 0
     style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
     st["stateFlags"] := style & WS_MINIMIZE
     WidgetOf[hwnd] := st
@@ -449,6 +451,8 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
             DllCall("GetWindowRect", "Ptr", hwnd, "Ptr", rc)
             st["dragStartWinX"] := NumGet(rc, 0, "Int")
             st["dragStartWinY"] := NumGet(rc, 4, "Int")
+            st["dragStartOffsetX"] := st["offsetX"]
+            st["dragStartOffsetY"] := st["offsetY"]
             st["dragging"] := true
             DllCall("SetCapture", "Ptr", hwnd)
         }
@@ -477,14 +481,21 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
             }
 
             target := st["target"]
-            if DllCall("IsWindow", "Ptr", target, "UInt") && DllCall("IsWindowVisible", "Ptr", target, "UInt") {
+            if DllCall("IsWindow", "Ptr", target, "UInt") {
                 style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
-                if !(style & WS_MINIMIZE) {
+                if DllCall("IsWindowVisible", "Ptr", target, "UInt") && !(style & WS_MINIMIZE) {
                     base := GetBaseWidgetPos(target, WidgetHeight(st))
                     if base {
                         st["offsetX"] := newX - base.x
                         st["offsetY"] := newY - base.y
                     }
+                } else {
+                    ; Parked (minimized or invisible): the target frame rect is
+                    ; meaningless, so carry the drag as a delta from the offset
+                    ; captured at drag start. Absolute-from-drag-start using the
+                    ; clamped newX/newY, so repeated moves never double-count.
+                    st["offsetX"] := st["dragStartOffsetX"] + (newX - st["dragStartWinX"])
+                    st["offsetY"] := st["dragStartOffsetY"] + (newY - st["dragStartWinY"])
                 }
             }
             return 0
