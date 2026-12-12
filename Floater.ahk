@@ -8,7 +8,7 @@
 ; ============================ Configuration ============================
 HOTKEY_LABEL       := "Ctrl+Alt+T" ; keep in sync with the ^!t hotkey defined below
 FOLLOW_INTERVAL_MS := 50           ; widget follow / housekeeping tick
-WIDGET_W           := 104          ; widget width (px)
+WIDGET_W           := 140          ; widget width (px)
 WIDGET_H           := 30           ; widget height (px)
 WIDGET_GAP_X       := 4            ; horizontal dock offset at the right edge
 WIDGET_GAP_Y       := 2            ; gap above the window's top edge
@@ -53,12 +53,14 @@ PinList    := []      ; pinned target hwnds, ordered bottom -> top
 LastActive := 0
 NextId     := 1
 
-; button columns (x start, width) inside the widget: minimize/restore | [drag area] | unpin
-BTN_X1 := 2, BTN_W := 32
-BTN_X3 := 70
+; button columns (x start, width) inside the widget: minimize/restore | topmost-toggle | [drag area] | unpin
+BTN_X1 := 2, BTN_X2 := 36, BTN_W := 32
+BTN_X3 := 106
 
 BTN_TXT_MIN     := "_"
 BTN_TXT_RESTORE := "O"
+BTN_TXT_TOP_ON  := "v"
+BTN_TXT_TOP_OFF := "^"
 BTN_TXT_CLOSE   := "X"
 
 H_INST         := DllCall("GetModuleHandle", "Ptr", 0, "Ptr")
@@ -143,6 +145,7 @@ CreateWidget(target) {
     st["offsetY"] := 0
     st["dragging"] := false
     st["downBtn"] := 0
+    st["topmost"] := true
     st["dragStartCurX"] := 0
     st["dragStartCurY"] := 0
     st["dragStartWinX"] := 0
@@ -213,6 +216,12 @@ TrackTick() {
             st["stateFlags"] := flags
             DllCall("InvalidateRect", "Ptr", st["hwnd"], "Ptr", 0, "Int", 1)
         }
+        liveTop := !!(DllCall("GetWindowLongW", "Ptr", t, "Int", -20, "UInt") & WS_EX_TOPMOST)
+        if liveTop != st["topmost"] {
+            st["topmost"] := liveTop
+            DllCall("InvalidateRect", "Ptr", st["hwnd"], "Ptr", 0, "Int", 1)
+            RestackPins()
+        }
         if (style & WS_MINIMIZE) || !DllCall("IsWindowVisible", "Ptr", t, "UInt")
             continue  ; parked: the widget stays at its last position
         PositionWidget(st)
@@ -233,22 +242,32 @@ TrackTick() {
     }
 }
 
-; Restack pins top -> bottom, each widget directly above its target.
-; Only called when the order changes (pin/unpin/activation).
+; Restack pins top -> bottom. Widgets always sit in the topmost band; a topmost
+; target sits directly below its widget, a non-topmost target is chained at the
+; top of the normal band instead. Only called when the order changes.
 RestackPins() {
-    prev := HWND_TOPMOST
+    prevTop := HWND_TOPMOST
+    prevNorm := 0 ; HWND_TOP (top of the normal band)
     loop PinList.Length {
         t := PinList[PinList.Length - A_Index + 1]
         if !PinOf.Has(t) || !WidgetOf.Has(PinOf[t])
             continue
         wid := WidgetOf[PinOf[t]]
-        DllCall("SetWindowPos", "Ptr", wid["hwnd"], "Ptr", prev, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+        DllCall("SetWindowPos", "Ptr", wid["hwnd"], "Ptr", prevTop, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
         style := DllCall("GetWindowLongW", "Ptr", t, "Int", -16, "UInt")
-        if !(style & WS_MINIMIZE) {
-            DllCall("SetWindowPos", "Ptr", t, "Ptr", wid["hwnd"], "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
-            prev := t
+        if wid["topmost"] {
+            if !(style & WS_MINIMIZE) {
+                DllCall("SetWindowPos", "Ptr", t, "Ptr", wid["hwnd"], "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+                prevTop := t
+            } else {
+                prevTop := wid["hwnd"]
+            }
         } else {
-            prev := wid["hwnd"]
+            prevTop := wid["hwnd"]
+            if !(style & WS_MINIMIZE) {
+                DllCall("SetWindowPos", "Ptr", t, "Ptr", prevNorm, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+                prevNorm := t
+            }
         }
     }
 }
@@ -316,7 +335,7 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
             DllCall("GetCursorPos", "Ptr", pt)
             DllCall("ScreenToClient", "Ptr", hwnd, "Ptr", pt)
             cx := NumGet(pt, 0, "Int")
-            if (cx >= BTN_X1 && cx < BTN_X1 + BTN_W) || (cx >= BTN_X3 && cx < BTN_X3 + BTN_W)
+            if (cx >= BTN_X1 && cx < BTN_X1 + BTN_W) || (cx >= BTN_X2 && cx < BTN_X2 + BTN_W) || (cx >= BTN_X3 && cx < BTN_X3 + BTN_W)
                 DllCall("SetCursor", "Ptr", H_CURSOR_HAND)
             else
                 DllCall("SetCursor", "Ptr", H_CURSOR_MOVE)
@@ -330,6 +349,8 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
         x := (lParam << 48) >> 48
         if x >= BTN_X1 && x < BTN_X1 + BTN_W {
             st["downBtn"] := 1
+        } else if x >= BTN_X2 && x < BTN_X2 + BTN_W {
+            st["downBtn"] := 2
         } else if x >= BTN_X3 && x < BTN_X3 + BTN_W {
             st["downBtn"] := 3
         } else {
@@ -399,6 +420,8 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
         btn := 0
         if x >= BTN_X1 && x < BTN_X1 + BTN_W
             btn := 1
+        else if x >= BTN_X2 && x < BTN_X2 + BTN_W
+            btn := 2
         else if x >= BTN_X3 && x < BTN_X3 + BTN_W
             btn := 3
 
@@ -410,11 +433,20 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
             }
             if btn = 1 {
                 style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
-                if style & WS_MINIMIZE
+                if style & WS_MINIMIZE {
                     DllCall("ShowWindow", "Ptr", target, "Int", SW_RESTORE)
-                else
+                    if !st["topmost"] {
+                        DllCall("BringWindowToTop", "Ptr", target)
+                        DllCall("SetForegroundWindow", "Ptr", target)
+                    }
+                } else
                     DllCall("ShowWindow", "Ptr", target, "Int", SW_MINIMIZE)
                 DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 1)
+            } else if btn = 2 {
+                st["topmost"] := !st["topmost"]
+                DllCall("SetWindowPos", "Ptr", target, "Ptr", st["topmost"] ? HWND_TOPMOST : HWND_NOTOPMOST, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+                DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 1)
+                RestackPins()
             } else if btn = 3 {
                 UnpinTarget(target)
             }
@@ -457,6 +489,7 @@ PaintWidget(hwnd) {
         }
     }
     DrawButtonText(hdc, BTN_X1, btn1Text)
+    DrawButtonText(hdc, BTN_X2, st && st["topmost"] ? BTN_TXT_TOP_ON : BTN_TXT_TOP_OFF)
     DrawButtonText(hdc, BTN_X3, BTN_TXT_CLOSE)
     if oldFont
         DllCall("SelectObject", "Ptr", hdc, "Ptr", oldFont, "Ptr")
