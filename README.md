@@ -21,7 +21,11 @@ Or double-click `Floater.ahk` if `.ahk` files are associated with AutoHotkey v2.
 +-------------------------------------+
 |   _   |  v/^  |   drag handle   | X |
 +-------------------------------------+
+|            title (optional)         |
++-------------------------------------+
 ```
+
+The second row only appears when the widget has been renamed (see below); untitled widgets are single-row.
 
 - Rendered with standard `Segoe UI` text symbols (`_`, `O`, `v`, `^`, `X`) for native and consistent appearance.
 - Operations use `SWP_NOACTIVATE` so interacting with the widget never steals focus from your active application.
@@ -35,6 +39,7 @@ Or double-click `Floater.ahk` if `.ahk` files are associated with AutoHotkey v2.
 | Toggle always-on-top | `v`/`^` button on the widget (`v` = window stays on top, `^` = window may go to background) |
 | Reposition widget | Drag the blank center handle (maintains relative offset to window) |
 | Widget color | Right-click the blank center handle and pick a preset color (applies to that widget only; resets on unpin) |
+| Rename widget | Right-click the blank center handle (or the title row) → **Rename**, type a title and press Enter (Esc or clicking away cancels; an empty title removes the title row). The title is shown in small text underneath the controls, applies to that widget only, and resets on unpin |
 | Unpin | `X` button on the widget, or `Ctrl+Alt+T` while the window is focused |
 
 ### Behavior Details
@@ -54,7 +59,8 @@ Constants at the top of `Floater.ahk`:
 |---|---|---|
 | Hotkey | `^!t` | Pin/unpin hotkey — change the `^!t::` line near the top of `Floater.ahk` (and `HOTKEY_LABEL` for tray text) |
 | `FOLLOW_INTERVAL_MS` | `50` | Widget follow / housekeeping tick in milliseconds |
-| `WIDGET_W` / `WIDGET_H` | `140` / `30` | Widget dimensions in pixels |
+| `WIDGET_W` / `WIDGET_H` | `140` / `30` | Widget width / controls-row height in pixels |
+| `TITLE_H` | `14` | Title row height in pixels (only when the widget is renamed; total height becomes `WIDGET_H + TITLE_H`) |
 | `WIDGET_GAP_X` / `WIDGET_GAP_Y` | `4` / `2` | Dock offset from the window's top-right edge |
 | `INSIDE_INSET` | `150` | How far inside the right edge the widget docks when maximized (keeps native caption buttons accessible) |
 | `UNPINNABLE_CLASSES` | shell classes | Window classes that can never be pinned |

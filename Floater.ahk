@@ -9,7 +9,8 @@
 HOTKEY_LABEL       := "Ctrl+Alt+T" ; keep in sync with the ^!t hotkey defined below
 FOLLOW_INTERVAL_MS := 50           ; widget follow / housekeeping tick
 WIDGET_W           := 140          ; widget width (px)
-WIDGET_H           := 30           ; widget height (px)
+WIDGET_H           := 30           ; controls row height (px); total height is WIDGET_H + TITLE_H when titled
+TITLE_H            := 14           ; title row height (px), only present when the widget has a title
 WIDGET_GAP_X       := 4            ; horizontal dock offset at the right edge
 WIDGET_GAP_Y       := 2            ; gap above the window's top edge
 INSIDE_INSET       := 150          ; dock this far in from the right edge when maximized or when there is no room above (clears the caption buttons)
@@ -29,6 +30,7 @@ WIDGET_COLORS := [
     { name: "Slate",   ref: 0x005A5A5A }  ; #5A5A5A
 ]
 COLOR_MENU_ID0 := 1000 ; menu command id for palette entry i is COLOR_MENU_ID0 + i
+RENAME_MENU_ID := 2000 ; menu command id for the Rename item (kept clear of the color range)
 
 ; ============================ Win32 constants ============================
 WS_MAXIMIZE      := 0x01000000
@@ -38,7 +40,12 @@ WS_THICKFRAME    := 0x00040000
 WS_POPUP         := 0x80000000
 WS_EX_TOPMOST    := 0x00000008
 WS_EX_TOOLWINDOW := 0x00000080
+WS_EX_CLIENTEDGE := 0x00000200
 WS_EX_NOACTIVATE := 0x08000000
+WS_CHILD         := 0x40000000
+WS_VISIBLE       := 0x10000000
+ES_AUTOHSCROLL   := 0x0080
+SW_SHOW          := 5
 SW_SHOWNOACTIVATE := 4
 SW_MAXIMIZE      := 3
 SW_MINIMIZE      := 6
@@ -56,7 +63,17 @@ WM_LBUTTONUP      := 0x0202
 WM_RBUTTONDOWN    := 0x0204
 WM_NULL           := 0x0000
 WM_CAPTURECHANGED := 0x0215
+WM_CLOSE          := 0x0010
+WM_ACTIVATE       := 0x0006
+WM_KEYDOWN        := 0x0100
+WM_KILLFOCUS      := 0x0008
+VK_RETURN         := 0x0D
+VK_ESCAPE         := 0x1B
+EM_SETSEL         := 0x00B1
+EM_SETLIMITTEXT   := 0x00C5
+WM_SETFONT        := 0x0030
 MF_STRING         := 0x00000000
+MF_SEPARATOR      := 0x00000800
 MF_CHECKED        := 0x00000008
 TPM_RETURNCMD     := 0x0100
 TPM_RIGHTBUTTON   := 0x0002
@@ -66,6 +83,7 @@ WM_NCDESTROY      := 0x0082
 DT_CENTER        := 0x00000001
 DT_VCENTER       := 0x00000004
 DT_SINGLELINE    := 0x00000008
+DT_END_ELLIPSIS  := 0x00008000
 
 ; ============================ Module state ============================
 PinOf      := Map()   ; target hwnd -> widget hwnd
@@ -93,17 +111,26 @@ for c in WIDGET_COLORS
 H_FONT         := DllCall("CreateFontW", "Int", -15, "Int", 0, "Int", 0, "Int", 0, "Int", 700,
     "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0,
     "Str", "Segoe UI", "Ptr")
+H_FONT_TITLE   := DllCall("CreateFontW", "Int", -9, "Int", 0, "Int", 0, "Int", 0, "Int", 400,
+    "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0,
+    "Str", "Segoe UI", "Ptr")
 H_CURSOR_HAND  := DllCall("LoadCursorW", "Ptr", 0, "Ptr", 32649, "Ptr") ; IDC_HAND
 H_CURSOR_MOVE  := DllCall("LoadCursorW", "Ptr", 0, "Ptr", 32646, "Ptr") ; IDC_SIZEALL
 
 global WIDGET_CLASS := "FloaterWidgetWnd"
 global WNDPROC_CB := 0
+global RENAME_CLASS := "FloaterRenameWnd"
+global RENAME_WNDPROC_CB := 0
+global RENAME_EDITPROC_CB := 0
+global RENAME_EDIT_ORIG := 0
+RenameState := "" ; Map while the rename editor is open: {st, widget, popup, edit, prevFg, commit}
 
 A_IconTip := "Floater - " HOTKEY_LABEL " pins/unpins the active window"
 
 ^!t:: TogglePin()
 
 InitWidgetClass()
+InitRenameClass()
 
 ; ============================ Core logic ============================
 TogglePin() {
@@ -129,8 +156,11 @@ TogglePin() {
 }
 
 UnpinTarget(target) {
+    global RenameState
     if !PinOf.Has(target)
         return
+    if RenameState && RenameState["widget"] = PinOf[target]
+        AbortRenameEditor()
     if DllCall("IsWindow", "Ptr", target, "UInt")
         DllCall("SetWindowPos", "Ptr", target, "Ptr", HWND_NOTOPMOST, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
     wid := WidgetOf.Has(PinOf[target]) ? WidgetOf[PinOf[target]] : ""
@@ -173,6 +203,7 @@ CreateWidget(target) {
     st["topmost"] := true
     st["foreground"] := true ; target was GetForegroundWindow() in TogglePin; TrackTick poll corrects races
     st["colorIdx"] := 1 ; index into WIDGET_COLORS (1 = Default)
+    st["title"] := "" ; optional second-row title (see WidgetHeight)
     st["dragStartCurX"] := 0
     st["dragStartCurY"] := 0
     st["dragStartWinX"] := 0
@@ -186,7 +217,12 @@ CreateWidget(target) {
     return hwnd
 }
 
-GetBaseWidgetPos(target) {
+; Total widget height: controls row only, or controls + title row when titled.
+WidgetHeight(st) {
+    return (st["title"] != "") ? WIDGET_H + TITLE_H : WIDGET_H
+}
+
+GetBaseWidgetPos(target, height := WIDGET_H) {
     rc := GetFrameRect(target)
     if rc.r <= rc.l || rc.b <= rc.t
         return ""
@@ -197,7 +233,7 @@ GetBaseWidgetPos(target) {
         y := rc.t + 4
     } else {
         x := rc.r - WIDGET_W + WIDGET_GAP_X
-        y := rc.t - WIDGET_H - WIDGET_GAP_Y
+        y := rc.t - height - WIDGET_GAP_Y
         if y < wa.t {
             y := rc.t + 4
             x := rc.r - WIDGET_W - INSIDE_INSET
@@ -210,14 +246,15 @@ PositionWidget(st, force := false) {
     if st["dragging"]
         return
     target := st["target"]
-    base := GetBaseWidgetPos(target)
+    h := WidgetHeight(st)
+    base := GetBaseWidgetPos(target, h)
     if !base
         return
     wa := base.wa
     x := base.x + st["offsetX"]
     y := base.y + st["offsetY"]
     x := Min(Max(x, wa.l), Max(wa.r - WIDGET_W, wa.l))
-    y := Min(Max(y, wa.t), Max(wa.b - WIDGET_H, wa.t))
+    y := Min(Max(y, wa.t), Max(wa.b - h, wa.t))
     if force || x != st["lastX"] || y != st["lastY"] {
         st["lastX"] := x
         st["lastY"] := y
@@ -350,6 +387,21 @@ InitWidgetClass() {
         throw Error("failed to register Floater widget window class")
 }
 
+InitRenameClass() {
+    global
+    RENAME_WNDPROC_CB := CallbackCreate(RenameWndProc, , 4)
+    wc := Buffer(80, 0)
+    NumPut("UInt", 80, wc, 0)            ; cbSize
+    NumPut("UInt", 0x00020000, wc, 4)    ; CS_DROPSHADOW
+    NumPut("Ptr", RENAME_WNDPROC_CB, wc, 8) ; lpfnWndProc
+    NumPut("Ptr", H_INST, wc, 24)        ; hInstance
+    NumPut("Ptr", H_BRUSH, wc, 48)       ; hbrBackground
+    NumPut("Ptr", StrPtr(RENAME_CLASS), wc, 64) ; lpszClassName
+    if !DllCall("RegisterClassExW", "Ptr", wc, "UShort")
+        throw Error("failed to register Floater rename window class")
+    RENAME_EDITPROC_CB := CallbackCreate(RenameEditProc, , 4)
+}
+
 WidgetWndProc(hwnd, msg, wParam, lParam) {
     if msg = WM_PAINT {
         PaintWidget(hwnd)
@@ -367,7 +419,8 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
             DllCall("GetCursorPos", "Ptr", pt)
             DllCall("ScreenToClient", "Ptr", hwnd, "Ptr", pt)
             cx := NumGet(pt, 0, "Int")
-            if (cx >= BTN_X1 && cx < BTN_X1 + BTN_W) || (cx >= BTN_X2 && cx < BTN_X2 + BTN_W) || (cx >= BTN_X3 && cx < BTN_X3 + BTN_W)
+            cy := NumGet(pt, 4, "Int")
+            if cy < WIDGET_H && ((cx >= BTN_X1 && cx < BTN_X1 + BTN_W) || (cx >= BTN_X2 && cx < BTN_X2 + BTN_W) || (cx >= BTN_X3 && cx < BTN_X3 + BTN_W))
                 DllCall("SetCursor", "Ptr", H_CURSOR_HAND)
             else
                 DllCall("SetCursor", "Ptr", H_CURSOR_MOVE)
@@ -379,11 +432,12 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
         if !st
             return 0
         x := (lParam << 48) >> 48
-        if x >= BTN_X1 && x < BTN_X1 + BTN_W {
+        y := (lParam << 32) >> 48
+        if y < WIDGET_H && x >= BTN_X1 && x < BTN_X1 + BTN_W {
             st["downBtn"] := 1
-        } else if x >= BTN_X2 && x < BTN_X2 + BTN_W {
+        } else if y < WIDGET_H && x >= BTN_X2 && x < BTN_X2 + BTN_W {
             st["downBtn"] := 2
-        } else if x >= BTN_X3 && x < BTN_X3 + BTN_W {
+        } else if y < WIDGET_H && x >= BTN_X3 && x < BTN_X3 + BTN_W {
             st["downBtn"] := 3
         } else {
             st["downBtn"] := 0
@@ -414,7 +468,7 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
 
             wa := GetWorkArea(curX, curY)
             newX := Min(Max(newX, wa.l), Max(wa.r - WIDGET_W, wa.l))
-            newY := Min(Max(newY, wa.t), Max(wa.b - WIDGET_H, wa.t))
+            newY := Min(Max(newY, wa.t), Max(wa.b - WidgetHeight(st), wa.t))
 
             if newX != st["lastX"] || newY != st["lastY"] {
                 st["lastX"] := newX
@@ -426,7 +480,7 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
             if DllCall("IsWindow", "Ptr", target, "UInt") && DllCall("IsWindowVisible", "Ptr", target, "UInt") {
                 style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
                 if !(style & WS_MINIMIZE) {
-                    base := GetBaseWidgetPos(target)
+                    base := GetBaseWidgetPos(target, WidgetHeight(st))
                     if base {
                         st["offsetX"] := newX - base.x
                         st["offsetY"] := newY - base.y
@@ -449,12 +503,13 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
         st["downBtn"] := 0
 
         x := (lParam << 48) >> 48
+        y := (lParam << 32) >> 48
         btn := 0
-        if x >= BTN_X1 && x < BTN_X1 + BTN_W
+        if y < WIDGET_H && x >= BTN_X1 && x < BTN_X1 + BTN_W
             btn := 1
-        else if x >= BTN_X2 && x < BTN_X2 + BTN_W
+        else if y < WIDGET_H && x >= BTN_X2 && x < BTN_X2 + BTN_W
             btn := 2
-        else if x >= BTN_X3 && x < BTN_X3 + BTN_W
+        else if y < WIDGET_H && x >= BTN_X3 && x < BTN_X3 + BTN_W
             btn := 3
 
         if downBtn = btn && btn != 0 {
@@ -500,7 +555,8 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
         if !st || st["dragging"]
             return 0
         x := (lParam << 48) >> 48
-        if x >= BTN_X2 + BTN_W && x < BTN_X3
+        y := (lParam << 32) >> 48
+        if y >= WIDGET_H || (x >= BTN_X2 + BTN_W && x < BTN_X3)
             ShowColorMenu(st)
         return 0
     }
@@ -528,6 +584,8 @@ ShowColorMenu(st) {
         flags := MF_STRING | (i = curIdx ? MF_CHECKED : 0)
         DllCall("AppendMenuW", "Ptr", hmenu, "UInt", flags, "Ptr", COLOR_MENU_ID0 + i, "Str", c.name)
     }
+    DllCall("AppendMenuW", "Ptr", hmenu, "UInt", MF_SEPARATOR, "Ptr", 0, "Str", "")
+    DllCall("AppendMenuW", "Ptr", hmenu, "UInt", MF_STRING, "Ptr", RENAME_MENU_ID, "Str", "Rename")
     pt := Buffer(8, 0)
     DllCall("GetCursorPos", "Ptr", pt)
     curX := NumGet(pt, 0, "Int")
@@ -537,6 +595,12 @@ ShowColorMenu(st) {
     DllCall("PostMessageW", "Ptr", hwnd, "UInt", WM_NULL, "Ptr", 0, "Ptr", 0)
     cmd := DllCall("TrackPopupMenuEx", "Ptr", hmenu, "UInt", TPM_RETURNCMD | TPM_RIGHTBUTTON, "Int", curX, "Int", curY, "Ptr", hwnd, "Ptr", 0, "UInt")
     DllCall("DestroyMenu", "Ptr", hmenu)
+    if cmd = RENAME_MENU_ID {
+        ; The editor captures prevFg itself and restores it (plus RestackPins)
+        ; when it closes; restoring here first would fight the editor for focus.
+        ShowRenameEditor(st, prevFg)
+        return
+    }
     if prevFg && prevFg != hwnd {
         DllCall("SetForegroundWindow", "Ptr", prevFg)
         ; Activating prevFg raises it above this NOACTIVATE widget; put the
@@ -548,6 +612,133 @@ ShowColorMenu(st) {
         st["colorIdx"] := cmd - COLOR_MENU_ID0
         DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 1)
     }
+}
+
+; ============================ Rename editor ============================
+; Raw Win32 popup+EDIT (Gui/InputBox are broken on this build). Enter commits,
+; Esc / focus loss cancels, empty text clears the title. Single instance: a
+; second open first aborts the previous editor.
+ShowRenameEditor(st, prevFg) {
+    global RenameState, RENAME_EDITPROC_CB, RENAME_EDIT_ORIG
+    if RenameState
+        AbortRenameEditor()
+    widget := st["hwnd"]
+    rc := Buffer(16, 0)
+    DllCall("GetWindowRect", "Ptr", widget, "Ptr", rc)
+    wl := NumGet(rc, 0, "Int"), wt := NumGet(rc, 4, "Int")
+    wr := NumGet(rc, 8, "Int"), wb := NumGet(rc, 12, "Int")
+    wa := GetWorkArea((wl + wr) // 2, (wt + wb) // 2)
+    ew := 220, eh := 28
+    ex := Min(Max(wl, wa.l), Max(wa.r - ew, wa.l))
+    ey := wb + 2
+    if ey + eh > wa.b
+        ey := wt - eh - 2
+    ey := Min(Max(ey, wa.t), Max(wa.b - eh, wa.t))
+    popup := DllCall("CreateWindowExW", "UInt", WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        "Str", RENAME_CLASS, "Str", "", "UInt", WS_POPUP,
+        "Int", ex, "Int", ey, "Int", ew, "Int", eh,
+        "Ptr", 0, "Ptr", 0, "Ptr", H_INST, "Ptr", 0, "Ptr")
+    if !popup
+        return
+    edit := DllCall("CreateWindowExW", "UInt", WS_EX_CLIENTEDGE,
+        "Str", "EDIT", "Str", st["title"], "UInt", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        "Int", 0, "Int", 0, "Int", ew, "Int", eh,
+        "Ptr", popup, "Ptr", 0, "Ptr", H_INST, "Ptr", 0, "Ptr")
+    if !edit {
+        DllCall("DestroyWindow", "Ptr", popup)
+        return
+    }
+    DllCall("SendMessageW", "Ptr", edit, "UInt", WM_SETFONT, "Ptr", H_FONT, "Ptr", 1, "Ptr")
+    DllCall("SendMessageW", "Ptr", edit, "UInt", EM_SETLIMITTEXT, "Ptr", 64, "Ptr", 0, "Ptr")
+    RenameState := Map("st", st, "widget", widget, "popup", popup, "edit", edit, "prevFg", prevFg, "commit", false)
+    RENAME_EDIT_ORIG := DllCall("SetWindowLongPtrW", "Ptr", edit, "Int", -4, "Ptr", RENAME_EDITPROC_CB, "Ptr")
+    DllCall("ShowWindow", "Ptr", popup, "Int", SW_SHOW)
+    DllCall("SetForegroundWindow", "Ptr", popup)
+    DllCall("SetFocus", "Ptr", edit)
+    DllCall("SendMessageW", "Ptr", edit, "UInt", EM_SETSEL, "Ptr", 0, "Ptr", -1, "Ptr")
+}
+
+RenameWndProc(hwnd, msg, wParam, lParam) {
+    global RenameState
+    if msg = WM_CLOSE {
+        CloseRenameEditor()
+        return 0
+    }
+    if msg = WM_ACTIVATE && wParam = 0 { ; WA_INACTIVE: focus went elsewhere -> cancel
+        if RenameState && RenameState["popup"] = hwnd {
+            RenameState["commit"] := false
+            DllCall("PostMessageW", "Ptr", hwnd, "UInt", WM_CLOSE, "Ptr", 0, "Ptr", 0, "Int")
+        }
+        return 0
+    }
+    return DllCall("DefWindowProcW", "Ptr", hwnd, "UInt", msg, "Ptr", wParam, "Ptr", lParam, "Ptr")
+}
+
+RenameEditProc(hwnd, msg, wParam, lParam) {
+    global RenameState, RENAME_EDIT_ORIG
+    if msg = WM_KEYDOWN && (wParam = VK_RETURN || wParam = VK_ESCAPE) {
+        if RenameState {
+            RenameState["commit"] := (wParam = VK_RETURN)
+            DllCall("PostMessageW", "Ptr", RenameState["popup"], "UInt", WM_CLOSE, "Ptr", 0, "Ptr", 0, "Int")
+        }
+        return 0
+    }
+    if msg = WM_KILLFOCUS && RenameState
+        DllCall("PostMessageW", "Ptr", RenameState["popup"], "UInt", WM_CLOSE, "Ptr", 0, "Ptr", 0, "Int")
+    if RENAME_EDIT_ORIG
+        return DllCall("CallWindowProcW", "Ptr", RENAME_EDIT_ORIG, "Ptr", hwnd, "UInt", msg, "Ptr", wParam, "Ptr", lParam, "Ptr")
+    return DllCall("DefWindowProcW", "Ptr", hwnd, "UInt", msg, "Ptr", wParam, "Ptr", lParam, "Ptr")
+}
+
+CloseRenameEditor() {
+    global RenameState
+    if !RenameState
+        return
+    st := RenameState["st"]
+    popup := RenameState["popup"]
+    edit := RenameState["edit"]
+    prevFg := RenameState["prevFg"]
+    commit := RenameState["commit"]
+    RenameState := "" ; clear first so re-entrant close attempts (killfocus during destroy) no-op
+    if commit && DllCall("IsWindow", "Ptr", st["target"], "UInt") {
+        len := DllCall("GetWindowTextLengthW", "Ptr", edit, "Int")
+        buf := Buffer((len + 1) * 2, 0)
+        DllCall("GetWindowTextW", "Ptr", edit, "Ptr", buf, "Int", len + 1, "Int")
+        ApplyTitle(st, Trim(StrGet(buf)))
+    }
+    if popup && DllCall("IsWindow", "Ptr", popup, "UInt")
+        DllCall("DestroyWindow", "Ptr", popup)
+    if prevFg && prevFg != popup && DllCall("IsWindow", "Ptr", prevFg, "UInt") {
+        DllCall("SetForegroundWindow", "Ptr", prevFg)
+        ; Activating prevFg raises it above the NOACTIVATE widget (see ShowColorMenu).
+        RestackPins()
+    }
+}
+
+AbortRenameEditor() {
+    global RenameState
+    if RenameState {
+        RenameState["commit"] := false
+        CloseRenameEditor()
+    }
+}
+
+ApplyTitle(st, newTitle) {
+    oldH := WidgetHeight(st)
+    st["title"] := newTitle
+    newH := WidgetHeight(st)
+    if newH != oldH {
+        DllCall("SetWindowPos", "Ptr", st["hwnd"], "Ptr", 0, "Int", 0, "Int", 0, "Int", WIDGET_W, "Int", newH, "UInt", SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+        target := st["target"]
+        ; Only re-dock a live, visible target; a parked (minimized) widget must
+        ; stay put rather than jump to its minimized-frame rect.
+        if DllCall("IsWindow", "Ptr", target, "UInt") && DllCall("IsWindowVisible", "Ptr", target, "UInt") {
+            style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
+            if !(style & WS_MINIMIZE)
+                PositionWidget(st, true)
+        }
+    }
+    DllCall("InvalidateRect", "Ptr", st["hwnd"], "Ptr", 0, "Int", 1)
 }
 
 PaintWidget(hwnd) {
@@ -580,6 +771,19 @@ PaintWidget(hwnd) {
     DrawButtonText(hdc, BTN_X1, btn1Text)
     DrawButtonText(hdc, BTN_X2, st && st["topmost"] ? BTN_TXT_TOP_ON : BTN_TXT_TOP_OFF)
     DrawButtonText(hdc, BTN_X3, BTN_TXT_CLOSE)
+    if st && st["title"] != "" {
+        ; Second row: small dim title centered under the controls, ellipsized
+        ; when it is wider than the widget.
+        DllCall("SelectObject", "Ptr", hdc, "Ptr", H_FONT_TITLE, "Ptr")
+        DllCall("SetTextColor", "Ptr", hdc, "UInt", 0xC8C8C8)
+        rcT := Buffer(16)
+        NumPut("Int", 0, rcT, 0)
+        NumPut("Int", WIDGET_H, rcT, 4)
+        NumPut("Int", WIDGET_W, rcT, 8)
+        NumPut("Int", WidgetHeight(st), rcT, 12)
+        title := st["title"]
+        DllCall("DrawTextW", "Ptr", hdc, "Str", title, "Int", StrLen(title), "Ptr", rcT, "UInt", DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+    }
     if oldFont
         DllCall("SelectObject", "Ptr", hdc, "Ptr", oldFont, "Ptr")
     DllCall("EndPaint", "Ptr", hwnd, "Ptr", ps)
