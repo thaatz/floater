@@ -171,6 +171,7 @@ CreateWidget(target) {
     st["dragging"] := false
     st["downBtn"] := 0
     st["topmost"] := true
+    st["foreground"] := true ; target was GetForegroundWindow() in TogglePin; TrackTick poll corrects races
     st["colorIdx"] := 1 ; index into WIDGET_COLORS (1 = Default)
     st["dragStartCurX"] := 0
     st["dragStartCurY"] := 0
@@ -226,6 +227,7 @@ PositionWidget(st, force := false) {
 
 TrackTick() {
     global LastActive
+    cur := DllCall("GetForegroundWindow", "Ptr")
     for t in PinList.Clone() {
         if !DllCall("IsWindow", "Ptr", t, "UInt") {
             UnpinTarget(t)
@@ -248,11 +250,15 @@ TrackTick() {
             DllCall("InvalidateRect", "Ptr", st["hwnd"], "Ptr", 0, "Int", 1)
             RestackPins()
         }
+        liveFg := (cur == t)
+        if !st.Has("foreground") || liveFg != st["foreground"] {
+            st["foreground"] := liveFg
+            DllCall("InvalidateRect", "Ptr", st["hwnd"], "Ptr", 0, "Int", 1)
+        }
         if (style & WS_MINIMIZE) || !DllCall("IsWindowVisible", "Ptr", t, "UInt")
             continue  ; parked: the widget stays at its last position
         PositionWidget(st)
     }
-    cur := DllCall("GetForegroundWindow", "Ptr")
     if cur != LastActive {
         LastActive := cur
         if cur && PinOf.Has(cur) && PinList[PinList.Length] != cur {
@@ -465,6 +471,16 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
                         DllCall("BringWindowToTop", "Ptr", target)
                         DllCall("SetForegroundWindow", "Ptr", target)
                     }
+                } else if !st["topmost"] && DllCall("IsWindowVisible", "Ptr", target, "UInt") && DllCall("GetForegroundWindow", "Ptr") != target {
+                    ; Raise + foreground best-effort: suite-verified that none of these take
+                    ; effect above the active window from posted (input-less) clicks, but a
+                    ; real widget click foregrounds and raises reliably. SW_RESTORE is
+                    ; skipped when maximized (restore would un-maximize the window).
+                    if !(style & WS_MAXIMIZE)
+                        DllCall("ShowWindow", "Ptr", target, "Int", SW_RESTORE)
+                    DllCall("BringWindowToTop", "Ptr", target)
+                    DllCall("SetWindowPos", "Ptr", target, "Ptr", 0, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+                    DllCall("SetForegroundWindow", "Ptr", target)
                 } else
                     DllCall("ShowWindow", "Ptr", target, "Int", SW_MINIMIZE)
                 DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 1)
@@ -556,6 +572,8 @@ PaintWidget(hwnd) {
         if DllCall("IsWindow", "Ptr", target, "UInt") {
             style := DllCall("GetWindowLongW", "Ptr", target, "Int", -16, "UInt")
             if style & WS_MINIMIZE
+                btn1Text := BTN_TXT_RESTORE
+            else if !st["topmost"] && st.Has("foreground") && !st["foreground"] && DllCall("IsWindowVisible", "Ptr", target, "UInt")
                 btn1Text := BTN_TXT_RESTORE
         }
     }

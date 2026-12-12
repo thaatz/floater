@@ -31,7 +31,7 @@ Or double-click `Floater.ahk` if `.ahk` files are associated with AutoHotkey v2.
 | Action | How |
 |---|---|
 | Pin / unpin focused window | `Ctrl+Alt+T` |
-| Minimize / restore | `_` button on the widget (toggles to `O` when minimized) |
+| Minimize / restore | `_` button on the widget (toggles to `O` when minimized, or when the window is topmost-off (`^`) and not in the foreground; clicking `O` brings it back to the front/foreground) |
 | Toggle always-on-top | `v`/`^` button on the widget (`v` = window stays on top, `^` = window may go to background) |
 | Reposition widget | Drag the blank center handle (maintains relative offset to window) |
 | Widget color | Right-click the blank center handle and pick a preset color (applies to that widget only; resets on unpin) |
@@ -41,7 +41,7 @@ Or double-click `Floater.ahk` if `.ahk` files are associated with AutoHotkey v2.
 
 - **Follow & Offset Persistence:** The widget stays always-on-top and tracks the target window as it moves, resizes, or moves between monitors. Dragging the center blank area repositions the widget; this relative offset is remembered and preserved as the target window moves.
 - **Minimized Parking:** When the target window is minimized, the widget parks in place on screen and switches its first button to `O`. Clicking `O` restores the window and rejoins the widget at its saved docked position. You can also drag the parked widget to a new screen location without corrupting your relative docking offset.
-- **Per-Window Always-On-Top Toggle:** New pins start always-on-top (`v`). Clicking `^` drops just that window out of the topmost band so it can go to the background, while its widget stays on top and keeps following it — click `O` on the parked/floating widget to restore and foreground the window (it stays non-topmost until you click `v` again). Unpinning and re-pinning resets the toggle to on.
+- **Per-Window Always-On-Top Toggle:** New pins start always-on-top (`v`). Clicking `^` drops just that window out of the topmost band so it can go to the background, while its widget stays on top and keeps following it — while a `^` window is not in the foreground its first button switches from `_` to `O`; click `O` on the parked/floating widget to restore (when minimized) or raise/foreground it best-effort (when visible but backgrounded), and it stays non-topmost until you click `v` again. A `v` window keeps `_` even while backgrounded. Unpinning and re-pinning resets the toggle to on.
 - **Multi-Window Pinning:** Multiple windows can be pinned at once; the most recently activated pinned window (and its widget) floats highest.
 - **Auto Cleanup:** If a pinned window closes or crashes, its floating widget is destroyed automatically.
 - **Protected Windows:** System shells such as the taskbar and desktop cannot be pinned.
