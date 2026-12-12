@@ -14,6 +14,21 @@ WIDGET_GAP_X       := 4            ; horizontal dock offset at the right edge
 WIDGET_GAP_Y       := 2            ; gap above the window's top edge
 INSIDE_INSET       := 150          ; dock this far in from the right edge when maximized or when there is no room above (clears the caption buttons)
 UNPINNABLE_CLASSES := ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "WorkerW", "Progman", "NotifyIconOverflowWindow"]
+; Widget color presets, shown by right-clicking the drag handle. Colors are
+; stored as Win32 COLORREF (0x00BBGGRR), NOT web #RRGGBB -- red/blue bytes
+; are swapped relative to hex notation (e.g. Navy #1F3864 -> 0x0064381F).
+; Keep presets dark so the near-white button text stays readable.
+WIDGET_COLORS := [
+    { name: "Default", ref: 0x002B2B2B }, ; #2B2B2B
+    { name: "Black",   ref: 0x00111111 }, ; #111111
+    { name: "Navy",    ref: 0x0064381F }, ; #1F3864
+    { name: "Blue",    ref: 0x009E5A00 }, ; #005A9E
+    { name: "Crimson", ref: 0x002D1E8B }, ; #8B1E2D
+    { name: "Forest",  ref: 0x0031561E }, ; #1E5631
+    { name: "Purple",  ref: 0x00832E4B }, ; #4B2E83
+    { name: "Slate",   ref: 0x005A5A5A }  ; #5A5A5A
+]
+COLOR_MENU_ID0 := 1000 ; menu command id for palette entry i is COLOR_MENU_ID0 + i
 
 ; ============================ Win32 constants ============================
 WS_MAXIMIZE      := 0x01000000
@@ -38,7 +53,13 @@ WM_SETCURSOR      := 0x0020
 WM_MOUSEMOVE      := 0x0200
 WM_LBUTTONDOWN    := 0x0201
 WM_LBUTTONUP      := 0x0202
+WM_RBUTTONDOWN    := 0x0204
+WM_NULL           := 0x0000
 WM_CAPTURECHANGED := 0x0215
+MF_STRING         := 0x00000000
+MF_CHECKED        := 0x00000008
+TPM_RETURNCMD     := 0x0100
+TPM_RIGHTBUTTON   := 0x0002
 WM_PAINT          := 0x000F
 WM_DESTROY        := 0x0002
 WM_NCDESTROY      := 0x0082
@@ -65,6 +86,10 @@ BTN_TXT_CLOSE   := "X"
 
 H_INST         := DllCall("GetModuleHandle", "Ptr", 0, "Ptr")
 H_BRUSH        := DllCall("CreateSolidBrush", "UInt", 0x2B2B2B, "Ptr")
+; One brush per preset, created once for the script's lifetime (index = colorIdx).
+COLOR_BRUSHES  := []
+for c in WIDGET_COLORS
+    COLOR_BRUSHES.Push(DllCall("CreateSolidBrush", "UInt", c.ref, "Ptr"))
 H_FONT         := DllCall("CreateFontW", "Int", -15, "Int", 0, "Int", 0, "Int", 0, "Int", 700,
     "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 0,
     "Str", "Segoe UI", "Ptr")
@@ -146,6 +171,7 @@ CreateWidget(target) {
     st["dragging"] := false
     st["downBtn"] := 0
     st["topmost"] := true
+    st["colorIdx"] := 1 ; index into WIDGET_COLORS (1 = Default)
     st["dragStartCurX"] := 0
     st["dragStartCurY"] := 0
     st["dragStartWinX"] := 0
@@ -453,6 +479,15 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
         }
         return 0
     }
+    if msg = WM_RBUTTONDOWN {
+        st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
+        if !st || st["dragging"]
+            return 0
+        x := (lParam << 48) >> 48
+        if x >= BTN_X2 + BTN_W && x < BTN_X3
+            ShowColorMenu(st)
+        return 0
+    }
     if msg = WM_CAPTURECHANGED {
         st := WidgetOf.Has(hwnd) ? WidgetOf[hwnd] : ""
         if st
@@ -466,6 +501,39 @@ WidgetWndProc(hwnd, msg, wParam, lParam) {
     return DllCall("DefWindowProcW", "Ptr", hwnd, "UInt", msg, "Ptr", wParam, "Ptr", lParam, "Ptr")
 }
 
+ShowColorMenu(st) {
+    global
+    hwnd := st["hwnd"]
+    hmenu := DllCall("CreatePopupMenu", "Ptr")
+    if !hmenu
+        return
+    curIdx := st.Has("colorIdx") ? st["colorIdx"] : 1
+    for i, c in WIDGET_COLORS {
+        flags := MF_STRING | (i = curIdx ? MF_CHECKED : 0)
+        DllCall("AppendMenuW", "Ptr", hmenu, "UInt", flags, "Ptr", COLOR_MENU_ID0 + i, "Str", c.name)
+    }
+    pt := Buffer(8, 0)
+    DllCall("GetCursorPos", "Ptr", pt)
+    curX := NumGet(pt, 0, "Int")
+    curY := NumGet(pt, 4, "Int")
+    prevFg := DllCall("GetForegroundWindow", "Ptr")
+    DllCall("SetForegroundWindow", "Ptr", hwnd)
+    DllCall("PostMessageW", "Ptr", hwnd, "UInt", WM_NULL, "Ptr", 0, "Ptr", 0)
+    cmd := DllCall("TrackPopupMenuEx", "Ptr", hmenu, "UInt", TPM_RETURNCMD | TPM_RIGHTBUTTON, "Int", curX, "Int", curY, "Ptr", hwnd, "Ptr", 0, "UInt")
+    DllCall("DestroyMenu", "Ptr", hmenu)
+    if prevFg && prevFg != hwnd {
+        DllCall("SetForegroundWindow", "Ptr", prevFg)
+        ; Activating prevFg raises it above this NOACTIVATE widget; put the
+        ; widget back on top (TrackTick skips restacking when the restored
+        ; window is already at the top of PinList).
+        RestackPins()
+    }
+    if cmd > COLOR_MENU_ID0 && cmd <= COLOR_MENU_ID0 + WIDGET_COLORS.Length {
+        st["colorIdx"] := cmd - COLOR_MENU_ID0
+        DllCall("InvalidateRect", "Ptr", hwnd, "Ptr", 0, "Int", 1)
+    }
+}
+
 PaintWidget(hwnd) {
     global
     static ps := Buffer(72, 0)
@@ -475,7 +543,10 @@ PaintWidget(hwnd) {
         return
     rc := Buffer(16, 0)
     DllCall("GetClientRect", "Ptr", hwnd, "Ptr", rc)
-    DllCall("FillRect", "Ptr", hdc, "Ptr", rc, "Ptr", H_BRUSH)
+    brush := H_BRUSH
+    if st && st.Has("colorIdx") && st["colorIdx"] >= 1 && st["colorIdx"] <= COLOR_BRUSHES.Length
+        brush := COLOR_BRUSHES[st["colorIdx"]]
+    DllCall("FillRect", "Ptr", hdc, "Ptr", rc, "Ptr", brush)
     DllCall("SetBkMode", "Ptr", hdc, "Int", 1) ; TRANSPARENT
     DllCall("SetTextColor", "Ptr", hdc, "UInt", 0xF0F0F0)
     oldFont := DllCall("SelectObject", "Ptr", hdc, "Ptr", H_FONT, "Ptr")

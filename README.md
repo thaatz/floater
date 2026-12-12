@@ -34,6 +34,7 @@ Or double-click `Floater.ahk` if `.ahk` files are associated with AutoHotkey v2.
 | Minimize / restore | `_` button on the widget (toggles to `O` when minimized) |
 | Toggle always-on-top | `v`/`^` button on the widget (`v` = window stays on top, `^` = window may go to background) |
 | Reposition widget | Drag the blank center handle (maintains relative offset to window) |
+| Widget color | Right-click the blank center handle and pick a preset color (applies to that widget only; resets on unpin) |
 | Unpin | `X` button on the widget, or `Ctrl+Alt+T` while the window is focused |
 
 ### Behavior Details
